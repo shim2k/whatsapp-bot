@@ -4,3 +4,6 @@ auth_state/
 data/
 .env
 logs/
+.claude/
+._*
+yarn.lock

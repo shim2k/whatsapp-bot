@@ -31,24 +31,28 @@ for arg in "$@"; do
   esac
 done
 
+# ── Pull latest (bot merges PRs to main) ───────────────────────────
+echo "▸ Pulling latest from git..."
+cd "$LOCAL_DIR"
+git pull --ff-only origin main 2>/dev/null || echo "  (skipped — not a git repo or no remote)"
+
 # ── Build locally ───────────────────────────────────────────────────
 echo "▸ Building TypeScript..."
-cd "$LOCAL_DIR"
 npx tsc
 
 # ── Bundle ──────────────────────────────────────────────────────────
 echo "▸ Creating archive..."
 ARCHIVE="/tmp/whatsapp-bot-deploy.tar.gz"
 
-# Always include code + compiled output
+# Always include code + compiled output (NOT .env — preserve server config)
 TAR_INCLUDES=(
   src/ dist/ package.json package-lock.json tsconfig.json
-  ecosystem.config.cjs .env .env.example
+  ecosystem.config.cjs .env.example
 )
 
 if $FULL; then
-  echo "  (full deploy — including auth_state/ and data/)"
-  TAR_INCLUDES+=(auth_state/ data/)
+  echo "  (full deploy — including .env, auth_state/ and data/)"
+  TAR_INCLUDES+=(.env auth_state/ data/)
 fi
 
 tar czf "$ARCHIVE" \
@@ -80,10 +84,14 @@ rm /tmp/whatsapp-bot-deploy.tar.gz
 # Create runtime dirs
 mkdir -p data/memory logs
 
-# Install/update deps
-npm ci --omit=dev --ignore-scripts 2>&1 | tail -1
+# Install/update deps (include devDeps so code-modifier can run `npx tsc`)
+npm ci --ignore-scripts 2>&1 | tail -1
 
-# Install pm2 if missing
+# Install yarn + pm2 if missing
+if ! command -v yarn &>/dev/null; then
+  echo "▸ Installing yarn..."
+  sudo npm install -g yarn
+fi
 if ! command -v pm2 &>/dev/null; then
   echo "▸ Installing pm2..."
   sudo npm install -g pm2
