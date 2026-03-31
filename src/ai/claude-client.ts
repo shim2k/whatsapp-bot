@@ -70,7 +70,7 @@ const MODIFY_CODEBASE_TOOL: Anthropic.Tool = {
       task_description: {
         type: "string",
         description:
-          "A clear, detailed description of what code changes to make.",
+          "A clear, detailed description in English of what code changes to make.",
       },
     },
     required: ["task_description"],
@@ -340,9 +340,7 @@ export class ClaudeClient {
           "[AI CODE-MODIFY] Modifying codebase"
         );
 
-        const result = await toolCallbacks.modifyCodebase(
-          input.task_description
-        );
+        const result = await toolCallbacks.modifyCodebase(input.task_description);
 
         toolResults.push({
           type: "tool_result",
