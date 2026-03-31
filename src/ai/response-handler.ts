@@ -1,10 +1,12 @@
+import { execSync } from "child_process";
 import { ClaudeClient } from "./claude-client.js";
+import { CodeModifier } from "./code-modifier.js";
 import { GroupMemory } from "./memory/group-memory.js";
 import { MemoryStore } from "./memory/memory-store.js";
 import type { AIConfig, AIDecision, BufferedMessage } from "./types.js";
 import logger from "../logger.js";
 
-const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean) => {
+const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean, hasCodeModify: boolean) => {
   const base = `You are ${botName}, a participant in a WhatsApp group chat.
 
 ## Personality
@@ -73,11 +75,18 @@ You have access to the \`search_history\` tool, which searches the group's full 
 - Sender filtering: \`sender\` to find what a specific person said
 - Results show complete messages with surrounding context`;
 
+  const codeModifyBlock = `
+
+## Self-Modification
+You have access to \`modify_codebase\` to change your own source code.
+Use when someone asks to add features, fix bugs, or change your behavior programmatically.
+Provide a clear, detailed task description in English. The bot restarts automatically after changes.`;
+
   const ending = `
 
 You MUST end with exactly one tool: send_message, send_poll, or stay_silent.`;
 
-  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + ending;
+  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasCodeModify ? codeModifyBlock : "") + ending;
 };
 
 const DEBOUNCE_MS = 2000;
@@ -92,8 +101,10 @@ export class ResponseHandler {
   >();
 
   private claudeClient: ClaudeClient;
+  private codeModifier = new CodeModifier();
   private memoryStore: MemoryStore;
   private config: AIConfig;
+  private pendingRestart = false;
   private sendCallback?: (groupId: string, text: string) => Promise<void>;
   private pollCallback?: (
     groupId: string,
@@ -210,12 +221,26 @@ export class ResponseHandler {
         logger.info({ group: groupId, note }, "[AI NOTE] Note saved");
       };
 
+      const modifyCodebase = async (description: string) => {
+        logger.info({ group: groupId, description }, "[CODE-MODIFY] Callback invoked");
+        if (this.sendCallback) {
+          await this.sendCallback(groupId, `Working on: ${description}...`);
+        }
+        const result = await this.codeModifier.modify(description);
+        logger.info(
+          { group: groupId, success: result.success, needsRestart: result.needsRestart, prUrl: result.prUrl },
+          "[CODE-MODIFY] Callback result"
+        );
+        if (result.needsRestart) this.pendingRestart = true;
+        return { summary: result.summary };
+      };
+
       const decision = await this.claudeClient.decideResponse(
-        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true),
+        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, true),
         fullMemory,
         recentMessages,
         this.config.botName,
-        { saveNote }
+        { saveNote, modifyCodebase }
       );
 
       // Send the message once (not per-caller)
@@ -253,6 +278,11 @@ export class ResponseHandler {
       for (const resolve of resolvers) {
         resolve(decision);
       }
+
+      if (this.pendingRestart) {
+        this.pendingRestart = false;
+        this.scheduleRestart();
+      }
     } catch (err) {
       logger.error({ group: groupId, err }, "[AI ERROR]");
       const fallback: AIDecision = {
@@ -263,6 +293,19 @@ export class ResponseHandler {
         resolve(fallback);
       }
     }
+  }
+
+  private scheduleRestart(): void {
+    logger.info("[RESTART] Scheduling restart in 3 seconds...");
+    setTimeout(() => {
+      try {
+        execSync("yarn build", { cwd: process.cwd(), timeout: 30_000 });
+        logger.info("[RESTART] Build succeeded, exiting for restart");
+        process.exit(0);
+      } catch (err) {
+        logger.error({ err }, "[RESTART] Build failed, skipping restart");
+      }
+    }, 3000);
   }
 
   private triggerConsolidation(

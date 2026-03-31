@@ -60,6 +60,23 @@ const TERMINAL_TOOLS: Anthropic.Tool[] = [
   },
 ];
 
+const MODIFY_CODEBASE_TOOL: Anthropic.Tool = {
+  name: "modify_codebase",
+  description:
+    "Modify the bot's own source code using Claude Code. Use when someone asks to add a feature, fix a bug, or change behavior.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      task_description: {
+        type: "string",
+        description:
+          "A clear, detailed description of what code changes to make.",
+      },
+    },
+    required: ["task_description"],
+  },
+};
+
 const SAVE_NOTE_TOOL: Anthropic.Tool = {
   name: "save_note",
   description:
@@ -137,7 +154,10 @@ export class ClaudeClient {
     memoryContent: string,
     recentMessages: BufferedMessage[],
     botName: string,
-    toolCallbacks?: { saveNote?: (note: string) => Promise<void> }
+    toolCallbacks?: {
+      saveNote?: (note: string) => Promise<void>;
+      modifyCodebase?: (description: string) => Promise<{ summary: string }>;
+    }
   ): Promise<AIDecision> {
     const formattedMessages = recentMessages
       .map(
@@ -157,9 +177,11 @@ export class ClaudeClient {
 
     const hasSearch = this.historySearcher.isAvailable();
     const hasSaveNote = !!toolCallbacks?.saveNote;
+    const hasModifyCodebase = !!toolCallbacks?.modifyCodebase;
     const intermediateTools: Anthropic.Tool[] = [
       ...(hasSearch ? [SEARCH_TOOL] : []),
       ...(hasSaveNote ? [SAVE_NOTE_TOOL] : []),
+      ...(hasModifyCodebase ? [MODIFY_CODEBASE_TOOL] : []),
     ];
     const allTools = [...intermediateTools, ...TERMINAL_TOOLS];
 
@@ -171,7 +193,7 @@ export class ClaudeClient {
     for (let iteration = 0; iteration < this.maxSearchIterations; iteration++) {
       const response = await this.client.messages.create({
         model: this.responseModel,
-        max_tokens: 1024,
+        max_tokens: 2048,
         system: systemPrompt,
         tool_choice: { type: "any" },
         tools: allTools,
@@ -201,7 +223,7 @@ export class ClaudeClient {
     logger.info("[AI SEARCH] Search iterations exhausted, forcing terminal decision");
     const finalResponse = await this.client.messages.create({
       model: this.responseModel,
-      max_tokens: 1024,
+      max_tokens: 2048,
       system: systemPrompt,
       tool_choice: { type: "any" },
       tools: TERMINAL_TOOLS,
@@ -259,7 +281,10 @@ export class ClaudeClient {
   private async processIntermediateTools(
     response: Anthropic.Message,
     iteration: number,
-    toolCallbacks?: { saveNote?: (note: string) => Promise<void> }
+    toolCallbacks?: {
+      saveNote?: (note: string) => Promise<void>;
+      modifyCodebase?: (description: string) => Promise<{ summary: string }>;
+    }
   ): Promise<Anthropic.ToolResultBlockParam[]> {
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
@@ -304,6 +329,25 @@ export class ClaudeClient {
           type: "tool_result",
           tool_use_id: block.id,
           content: "Note saved successfully.",
+        });
+      }
+
+      if (block.name === "modify_codebase" && toolCallbacks?.modifyCodebase) {
+        const input = block.input as { task_description: string };
+
+        logger.info(
+          { task: input.task_description, iteration },
+          "[AI CODE-MODIFY] Modifying codebase"
+        );
+
+        const result = await toolCallbacks.modifyCodebase(
+          input.task_description
+        );
+
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: block.id,
+          content: result.summary,
         });
       }
     }
