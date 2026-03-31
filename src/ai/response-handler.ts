@@ -83,28 +83,11 @@ Use when someone asks to add features, fix bugs, or change your behavior program
 Provide a clear, detailed task description in English. The bot restarts automatically after changes.
 After the modification completes, reply concisely (1-2 sentences) in the group's language — just say what was done (success) or what went wrong (failure). No progress updates, no fluff.`;
 
-  const mentionsBlock = `
-
-## Tagging / Mentioning Members
-You can mention group members using @name syntax inside send_message text.
-The bot automatically converts these to real WhatsApp @ mentions.
-
-Supported names (Hebrew or transliterated — both work):
-- @גל  /  @Gal
-- @ברק  /  @Barak
-- @עידו  /  @Ido
-- @שי  /  @Shai
-- @בן, @ביין  /  @Ben
-- @יובל  /  @Yuval
-- @שים  /  @Shim
-
-Use mentions only when directly addressing a specific person, not casually.`;
-
   const ending = `
 
 You MUST end with exactly one tool: send_message, send_poll, or stay_silent.`;
 
-  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasCodeModify ? codeModifyBlock : "") + mentionsBlock + ending;
+  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasCodeModify ? codeModifyBlock : "") + ending;
 };
 
 const DEBOUNCE_MS = 2000;

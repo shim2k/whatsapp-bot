@@ -19,7 +19,7 @@ export const config: AppConfig = {
   ai: {
     anthropicApiKey: process.env.ANTHROPIC_API_KEY || "",
     responseModel:
-      process.env.AI_RESPONSE_MODEL || "claude-sonnet-4-6",
+      process.env.AI_RESPONSE_MODEL || "claude-opus-4-5",
     consolidationModel:
       process.env.AI_CONSOLIDATION_MODEL || "claude-haiku-4-5-20251001",
     slidingWindowSize: parseInt(process.env.AI_WINDOW_SIZE || "50", 10),

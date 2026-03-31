@@ -138,7 +138,10 @@ export class ClaudeClient {
   private maxSearchIterations: number;
 
   constructor(config: AIConfig) {
-    this.client = new Anthropic({ apiKey: config.anthropicApiKey });
+    this.client = new Anthropic({
+      apiKey: config.anthropicApiKey,
+      timeout: 60_000, // 60s timeout per request
+    });
     this.responseModel = config.responseModel;
     this.consolidationModel = config.consolidationModel;
     this.historySearcher = new HistorySearcher(config.chatHistoryFile || "");
@@ -191,6 +194,8 @@ export class ClaudeClient {
 
     // Phase 1: Agentic search loop — Claude can search up to maxSearchIterations times
     for (let iteration = 0; iteration < this.maxSearchIterations; iteration++) {
+      logger.info({ iteration, model: this.responseModel, msgCount: messages.length }, "[AI] Calling Claude API");
+      const startMs = Date.now();
       const response = await this.client.messages.create({
         model: this.responseModel,
         max_tokens: 2048,
@@ -199,6 +204,10 @@ export class ClaudeClient {
         tools: allTools,
         messages,
       });
+      logger.info(
+        { iteration, durationMs: Date.now() - startMs, stopReason: response.stop_reason, contentTypes: response.content.map(b => b.type) },
+        "[AI] Claude API responded"
+      );
 
       const decision = this.extractTerminalDecision(response, iteration);
       if (decision) return decision;
@@ -213,7 +222,12 @@ export class ClaudeClient {
         messages.push({ role: "assistant", content: response.content });
         messages.push({ role: "user", content: toolResults });
       } else {
-        // No recognized tools at all — break to forced terminal
+        // Check if Claude returned text without any tool — use it directly
+        const textFallback = response.content.find((b) => b.type === "text");
+        if (textFallback && textFallback.text.trim()) {
+          logger.warn({ iteration }, "[AI] No tool call in loop, using text content as response");
+          return { action: "send", text: textFallback.text };
+        }
         logger.warn({ iteration }, "[AI] No recognized tool in response, forcing terminal");
         break;
       }
@@ -221,6 +235,7 @@ export class ClaudeClient {
 
     // Phase 2: Force terminal decision — only send_message / stay_silent available
     logger.info("[AI SEARCH] Search iterations exhausted, forcing terminal decision");
+    const finalStartMs = Date.now();
     const finalResponse = await this.client.messages.create({
       model: this.responseModel,
       max_tokens: 2048,
@@ -229,12 +244,31 @@ export class ClaudeClient {
       tools: TERMINAL_TOOLS,
       messages,
     });
+    logger.info(
+      { durationMs: Date.now() - finalStartMs, stopReason: finalResponse.stop_reason, contentTypes: finalResponse.content.map(b => b.type) },
+      "[AI] Forced terminal API responded"
+    );
 
     const finalDecision = this.extractTerminalDecision(finalResponse, this.maxSearchIterations);
     if (finalDecision) return finalDecision;
 
-    // True fallback — should never reach here with tool_choice: "any" + terminal tools
-    logger.error("[AI] Failed to get terminal decision even with forced tools");
+    // Fallback: if Claude returned text but no tool call, use the text as a response
+    const textBlock = finalResponse.content.find((b) => b.type === "text");
+    if (textBlock && textBlock.text.trim()) {
+      logger.warn(
+        { stopReason: finalResponse.stop_reason, text: textBlock.text.slice(0, 200) },
+        "[AI] No tool call in forced terminal, using text content as response"
+      );
+      return { action: "send", text: textBlock.text };
+    }
+
+    logger.error(
+      {
+        stopReason: finalResponse.stop_reason,
+        contentTypes: finalResponse.content.map((b) => b.type),
+      },
+      "[AI] Failed to get terminal decision even with forced tools"
+    );
     return { action: "silent", reason: "Failed to get decision" };
   }
 

@@ -11,7 +11,6 @@ import qrcode from "qrcode-terminal";
 import { Boom } from "@hapi/boom";
 import { config } from "./config.js";
 import logger from "./logger.js";
-import { ParticipantCache } from "./participant-cache.js";
 
 export type ConnectionStatus = "disconnected" | "connecting" | "open";
 
@@ -19,9 +18,6 @@ export class WhatsAppClient extends EventEmitter {
   private sock: WASocket | null = null;
   private _status: ConnectionStatus = "disconnected";
   private logger = pino({ level: config.logLevel });
-
-  /** Public so index.ts / response-handler can read group member lists if needed. */
-  readonly participantCache = new ParticipantCache();
 
   get status(): ConnectionStatus {
     return this._status;
@@ -43,47 +39,6 @@ export class WhatsAppClient extends EventEmitter {
 
     this.sock.ev.on("creds.update", saveCreds);
 
-    // ── Contact name discovery ─────────────────────────────────────────────
-    // Baileys fires this on start-up with the local contact store and
-    // whenever a push-name changes.
-    this.sock.ev.on("contacts.upsert", (contacts) => {
-      for (const contact of contacts) {
-        const pushName =
-          (contact as { notify?: string }).notify ??
-          (contact as { name?: string }).name ??
-          "";
-        if (pushName) {
-          this.participantCache.updateContact(contact.id, pushName);
-        }
-      }
-    });
-
-    // ── Group participant list changes ────────────────────────────────────
-    this.sock.ev.on("group-participants.update", (update) => {
-      const { id: groupJid, participants, action } = update;
-      if (!this.isAllowed(groupJid)) return;
-
-      if (action === "remove") {
-        for (const jid of participants) {
-          this.participantCache.removeGroupMember(groupJid, jid);
-        }
-        logger.debug(
-          { group: groupJid, removed: participants },
-          "[PARTICIPANTS] Members removed"
-        );
-      } else {
-        // "add" | "promote" | "demote" — ensure they are in the cache
-        for (const jid of participants) {
-          this.participantCache.addGroupMember(groupJid, jid);
-        }
-        logger.debug(
-          { group: groupJid, action, added: participants },
-          "[PARTICIPANTS] Members updated"
-        );
-      }
-    });
-
-    // ── Connection lifecycle ───────────────────────────────────────────────
     this.sock.ev.on("connection.update", (update) => {
       const { connection, lastDisconnect, qr } = update;
 
@@ -108,14 +63,9 @@ export class WhatsAppClient extends EventEmitter {
         this._status = "open";
         this.logger.info("WhatsApp connection open");
         this.emit("open");
-
-        // Pre-populate participant JIDs for all allowed groups so mention
-        // resolution works even before the first message arrives.
-        this.refreshAllGroupParticipants();
       }
     });
 
-    // ── Incoming messages ─────────────────────────────────────────────────
     this.sock.ev.on("messages.upsert", ({ messages, type }) => {
       if (type !== "notify") return;
 
@@ -124,13 +74,6 @@ export class WhatsAppClient extends EventEmitter {
         const jid = msg.key.remoteJid;
         if (!jid || !jid.endsWith("@g.us")) continue;
         if (!this.isAllowed(jid)) continue;
-
-        // Keep the participant cache warm from live traffic
-        const participantJid = msg.key.participant ?? "";
-        const pushName = msg.pushName ?? "";
-        if (participantJid) {
-          this.participantCache.recordMessage(jid, participantJid, pushName);
-        }
 
         this.emit("message", {
           groupId: jid,
@@ -146,36 +89,14 @@ export class WhatsAppClient extends EventEmitter {
     });
   }
 
-  /**
-   * Send a text message. If the text contains `@name` patterns, they are
-   * automatically resolved to real WhatsApp JID mentions via the participant
-   * cache before sending.
-   */
-  async sendMessage(groupId: string, text: string): Promise<void> {
+  async sendMessage(
+    groupId: string,
+    text: string
+  ): Promise<void> {
     if (!this.sock) throw new Error("Client not connected");
     if (!this.isAllowed(groupId)) {
       throw new Error(`Group ${groupId} is not in the allowlist`);
     }
-
-    if (text.includes("@")) {
-      // Lazy-fetch participants if the cache is cold for this group
-      if (this.participantCache.getParticipants(groupId).length === 0) {
-        await this.refreshGroupParticipants(groupId);
-      }
-
-      const { text: resolvedText, mentions } =
-        this.participantCache.resolveMentions(groupId, text);
-
-      if (mentions.length > 0) {
-        logger.info(
-          { group: groupId, mentions },
-          "[MENTIONS] Sending message with mentions"
-        );
-        await this.sock.sendMessage(groupId, { text: resolvedText, mentions });
-        return;
-      }
-    }
-
     await this.sock.sendMessage(groupId, { text });
   }
 
@@ -211,50 +132,8 @@ export class WhatsAppClient extends EventEmitter {
       }));
   }
 
-  // ── Private helpers ──────────────────────────────────────────────────────
-
   private isAllowed(jid: string): boolean {
     if (config.allowedGroupIds.length === 0) return true;
     return config.allowedGroupIds.includes(jid);
-  }
-
-  /** Fetch and cache participant JIDs for a single group. */
-  private async refreshGroupParticipants(groupJid: string): Promise<void> {
-    if (!this.sock) return;
-    try {
-      const metadata = await this.sock.groupMetadata(groupJid);
-      const jids = metadata.participants.map((p) => p.id);
-      this.participantCache.setGroupMembers(groupJid, jids);
-      logger.debug(
-        { group: groupJid, count: jids.length },
-        "[PARTICIPANTS] Fetched via groupMetadata"
-      );
-    } catch (err) {
-      logger.warn(
-        { group: groupJid, err },
-        "[PARTICIPANTS] Failed to fetch groupMetadata"
-      );
-    }
-  }
-
-  /** Fire-and-forget: refresh all allowed groups on connection open. */
-  private refreshAllGroupParticipants(): void {
-    (async () => {
-      if (!this.sock) return;
-      try {
-        const all = await this.sock.groupFetchAllParticipating();
-        for (const [groupJid, meta] of Object.entries(all)) {
-          if (!this.isAllowed(groupJid)) continue;
-          const jids = meta.participants.map((p) => p.id);
-          this.participantCache.setGroupMembers(groupJid, jids);
-        }
-        logger.info("[PARTICIPANTS] All group participant lists pre-cached");
-      } catch (err) {
-        logger.warn(
-          { err },
-          "[PARTICIPANTS] Failed to pre-cache group participants"
-        );
-      }
-    })();
   }
 }

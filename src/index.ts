@@ -41,10 +41,34 @@ async function main() {
     await handler.handleMessage(msg.groupId, buffered);
   });
 
+  // Broadcast a short message to every allowed group.
+  const announce = async (text: string) => {
+    for (const groupId of config.allowedGroupIds) {
+      try {
+        await client.sendMessage(groupId, text);
+      } catch (err) {
+        logger.warn({ groupId, err }, "Failed to send announcement");
+      }
+    }
+  };
+
+  client.on("open", async () => {
+    await announce("עליתי");
+  });
+
   client.on("logged-out", () => {
     logger.error("Logged out. Delete auth_state/ and restart to re-scan QR.");
     process.exit(1);
   });
+
+  const shutdown = async (signal: string) => {
+    logger.info(`Received ${signal}, shutting down`);
+    await announce("יורד");
+    process.exit(0);
+  };
+
+  process.on("SIGTERM", () => { shutdown("SIGTERM").catch(() => process.exit(0)); });
+  process.on("SIGINT",  () => { shutdown("SIGINT").catch(() => process.exit(0)); });
 
   await client.connect();
 
