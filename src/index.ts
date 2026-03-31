@@ -46,6 +46,33 @@ async function main() {
     process.exit(1);
   });
 
+  // Announce when the bot comes online (fires on every connect / reconnect)
+  client.on("open", async () => {
+    for (const groupId of config.allowedGroupIds) {
+      try {
+        await client.sendMessage(groupId, "חזרתי");
+      } catch (err) {
+        logger.warn({ groupId, err }, "Failed to send startup announcement");
+      }
+    }
+  });
+
+  // Graceful shutdown — say goodbye before the process exits
+  async function shutdown(signal: string): Promise<void> {
+    logger.info(`Received ${signal}, shutting down`);
+    for (const groupId of config.allowedGroupIds) {
+      try {
+        await client.sendMessage(groupId, "יורד");
+      } catch (err) {
+        logger.warn({ groupId, err }, "Failed to send shutdown announcement");
+      }
+    }
+    process.exit(0);
+  }
+
+  process.on("SIGTERM", () => { shutdown("SIGTERM").catch(() => process.exit(1)); });
+  process.on("SIGINT",  () => { shutdown("SIGINT").catch(() => process.exit(1)); });
+
   await client.connect();
 
   const app = express();
