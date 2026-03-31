@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "Bash(node --version:*)",
+      "Bash(npm:*)",
+      "Bash(npx tsc:*)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:www.npmjs.com)",
+      "WebFetch(domain:baileys.wiki)",
+      "WebFetch(domain:www.blog.brightcoding.dev)",
+      "WebFetch(domain:app.unpkg.com)",
+      "Bash(python3:*)",
+      "Bash(perl:*)",
+      "Bash(npx tsx:*)",
+      "WebFetch(domain:github.com)",
+      "Bash(gh auth:*)",
+      "Bash(git init:*)",
+      "Bash(git add:*)"
+    ]
+  }
+}
