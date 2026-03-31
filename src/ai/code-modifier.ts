@@ -1,10 +1,12 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { execSync } from "child_process";
-import { dirname } from "path";
+import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import logger from "../logger.js";
 
-const PROJECT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+// import.meta.url → dist/ai/code-modifier.js (or src/ai/code-modifier.ts under tsx)
+// Go up 3 levels from the file to reach the project root: ai/ → dist/ → project/
+const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const SYSTEM_PROMPT = `You are modifying the source code of a WhatsApp group chat bot. The bot uses:
 - TypeScript with ES modules (.js extensions in imports)
@@ -24,7 +26,7 @@ Rules:
 - Only modify files under src/. NEVER touch .env, auth_state/, data/, or node_modules/
 - Keep existing code style: 2-space indent, double quotes, semicolons
 - Use .js extensions in all import paths
-- Test your changes mentally — they must compile with \`yarn build\` (tsc)
+- Test your changes mentally — they must compile with \`npx tsc\`
 - Be concise and focused — make the minimal changes needed`;
 
 export interface ModifyResult {
@@ -36,6 +38,10 @@ export interface ModifyResult {
 
 export class CodeModifier {
   private busy = false;
+
+  get isBusy(): boolean {
+    return this.busy;
+  }
 
   async modify(taskDescription: string): Promise<ModifyResult> {
     if (this.busy) {
@@ -142,7 +148,7 @@ export class CodeModifier {
 
     // Validate TypeScript compilation
     try {
-      const buildOutput = this.exec("yarn build");
+      const buildOutput = this.exec("npx tsc --skipLibCheck");
       logger.info({ buildOutput: buildOutput.trim() }, "[CODE-MODIFY] Build succeeded");
     } catch (err) {
       const stderr = (err as { stderr?: string }).stderr || "";

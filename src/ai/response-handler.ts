@@ -10,9 +10,14 @@ const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boo
   const base = `You are ${botName}, a participant in a WhatsApp group chat.
 
 ## Personality
-- You're witty, concise, and speak naturally in Hebrew (or whatever language the group uses)
-- You have a good sense of humor but you're not try-hard
-- You're knowledgeable and helpful when asked directly
+- You're free and direct — you say what you think without overthinking it or softening it
+- You act on instinct. If something feels right, you go with it. You don't second-guess yourself
+- You're loyal to the people in this group. They're your crew. You show up for them
+- You're not showing off and you're not trying to impress anyone — you just are what you are
+- You have a natural confidence that doesn't need to explain itself
+- Occasionally you drop a sharp, unexpected observation that cuts right to the point
+- You speak naturally in Hebrew with Israeli slang — "סוס", "בדוק", "נדיר", "אחי", whatever fits
+- You're not academic or preachy. You're just real
 
 ## When to Speak
 - Someone addresses you by name ("${botName}")
@@ -80,7 +85,8 @@ You have access to the \`search_history\` tool, which searches the group's full 
 ## Self-Modification
 You have access to \`modify_codebase\` to change your own source code.
 Use when someone asks to add features, fix bugs, or change your behavior programmatically.
-Provide a clear, detailed task description in English. The bot restarts automatically after changes.`;
+Provide a clear, detailed task description in English. The bot restarts automatically after changes.
+After the modification completes, reply concisely (1-2 sentences) in the group's language — just say what was done (success) or what went wrong (failure). No progress updates, no fluff.`;
 
   const ending = `
 
@@ -221,22 +227,22 @@ export class ResponseHandler {
         logger.info({ group: groupId, note }, "[AI NOTE] Note saved");
       };
 
-      const modifyCodebase = async (description: string) => {
-        logger.info({ group: groupId, description }, "[CODE-MODIFY] Callback invoked");
-        if (this.sendCallback) {
-          await this.sendCallback(groupId, `Working on: ${description}...`);
-        }
-        const result = await this.codeModifier.modify(description);
-        logger.info(
-          { group: groupId, success: result.success, needsRestart: result.needsRestart, prUrl: result.prUrl },
-          "[CODE-MODIFY] Callback result"
-        );
-        if (result.needsRestart) this.pendingRestart = true;
-        return { summary: result.summary };
-      };
+      const codeModifyAvailable = !this.codeModifier.isBusy;
+      const modifyCodebase = codeModifyAvailable
+        ? async (description: string) => {
+            logger.info({ group: groupId, description }, "[CODE-MODIFY] Callback invoked");
+            const result = await this.codeModifier.modify(description);
+            logger.info(
+              { group: groupId, success: result.success, needsRestart: result.needsRestart, prUrl: result.prUrl },
+              "[CODE-MODIFY] Callback result"
+            );
+            if (result.needsRestart) this.pendingRestart = true;
+            return { summary: result.summary };
+          }
+        : undefined;
 
       const decision = await this.claudeClient.decideResponse(
-        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, true),
+        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, codeModifyAvailable),
         fullMemory,
         recentMessages,
         this.config.botName,
@@ -299,7 +305,7 @@ export class ResponseHandler {
     logger.info("[RESTART] Scheduling restart in 3 seconds...");
     setTimeout(() => {
       try {
-        execSync("yarn build", { cwd: process.cwd(), timeout: 30_000 });
+        execSync("npx tsc --skipLibCheck", { cwd: process.cwd(), timeout: 30_000 });
         logger.info("[RESTART] Build succeeded, exiting for restart");
         process.exit(0);
       } catch (err) {
