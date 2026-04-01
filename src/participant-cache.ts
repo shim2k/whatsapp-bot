@@ -6,6 +6,19 @@ export interface Participant {
 }
 
 /**
+ * Hardcoded phone-number → display-name seeds for group members whose push
+ * name may not yet be in the live cache (e.g. they haven't sent a message
+ * since the last restart and aren't saved as a contact on the bot's phone).
+ *
+ * Key: bare phone number — digits only, no "+" or "@…" suffix.
+ * Live push names from contacts.upsert / message traffic always take priority
+ * over these seeds; seeds are only used as a last-resort fallback.
+ */
+const STATIC_NAME_SEEDS: Record<string, string> = {
+  "972525539354": "שי",  // Shai
+};
+
+/**
  * Known name aliases for the group — Hebrew names + common transliterations/nicknames.
  * Each entry: [aliases_to_match_on_input[], canonical_search_terms_for_pushname_lookup[]].
  * Add or extend these as the group's naming conventions evolve.
@@ -86,10 +99,14 @@ export class ParticipantCache {
   getParticipants(groupJid: string): Participant[] {
     const members = this.groupMembers.get(groupJid);
     if (!members) return [];
-    return Array.from(members).map((jid) => ({
-      id: jid,
-      pushName: this.contacts.get(jid) ?? "",
-    }));
+    return Array.from(members).map((jid) => {
+      const liveName = this.contacts.get(jid) ?? "";
+      // Fall back to static seed (keyed on bare phone number) when the live
+      // cache has no name yet — e.g. member hasn't sent a message since restart.
+      const phone = jid.split("@")[0];
+      const pushName = liveName || STATIC_NAME_SEEDS[phone] || "";
+      return { id: jid, pushName };
+    });
   }
 
   /**

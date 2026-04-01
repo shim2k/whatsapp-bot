@@ -225,6 +225,15 @@ export class WhatsAppClient extends EventEmitter {
       const metadata = await this.sock.groupMetadata(groupJid);
       const jids = metadata.participants.map((p) => p.id);
       this.participantCache.setGroupMembers(groupJid, jids);
+      // Opportunistically harvest any name/notify field Baileys may provide on
+      // the participant object (not in the official type, but present in some
+      // builds/versions). Live contacts.upsert names take priority since
+      // updateContact only writes when pushName is truthy.
+      for (const p of metadata.participants) {
+        const extra = p as { notify?: string; name?: string };
+        const name = extra.notify ?? extra.name ?? "";
+        if (name) this.participantCache.updateContact(p.id, name);
+      }
       logger.debug(
         { group: groupJid, count: jids.length },
         "[PARTICIPANTS] Fetched via groupMetadata"
@@ -247,6 +256,12 @@ export class WhatsAppClient extends EventEmitter {
           if (!this.isAllowed(groupJid)) continue;
           const jids = meta.participants.map((p) => p.id);
           this.participantCache.setGroupMembers(groupJid, jids);
+          // Same opportunistic name harvest as in refreshGroupParticipants.
+          for (const p of meta.participants) {
+            const extra = p as { notify?: string; name?: string };
+            const name = extra.notify ?? extra.name ?? "";
+            if (name) this.participantCache.updateContact(p.id, name);
+          }
         }
         logger.info("[PARTICIPANTS] All group participant lists pre-cached");
       } catch (err) {
