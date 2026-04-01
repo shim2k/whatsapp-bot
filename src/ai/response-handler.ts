@@ -5,6 +5,7 @@ import { GroupMemory } from "./memory/group-memory.js";
 import { MemoryStore } from "./memory/memory-store.js";
 import type { AIConfig, AIDecision, BufferedMessage } from "./types.js";
 import logger from "../logger.js";
+import { DailySummaryStore } from "./daily-summary.js";
 
 const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean, hasCodeModify: boolean) => {
   const base = `You are ${botName}, a participant in a WhatsApp group chat.
@@ -121,6 +122,7 @@ export class ResponseHandler {
   private claudeClient: ClaudeClient;
   private codeModifier = new CodeModifier();
   private memoryStore: MemoryStore;
+  private dailySummaryStore?: DailySummaryStore;
   private config: AIConfig;
   private pendingRestart = false;
   private sendCallback?: (groupId: string, text: string) => Promise<void>;
@@ -135,6 +137,14 @@ export class ResponseHandler {
     this.config = config;
     this.claudeClient = new ClaudeClient(config);
     this.memoryStore = new MemoryStore(config.memoryDir);
+    if (config.dailySummariesFile && config.chatHistoryFile) {
+      this.dailySummaryStore = new DailySummaryStore(
+        config.dailySummariesFile,
+        config.anthropicApiKey,
+        config.consolidationModel,
+        config.chatHistoryFile
+      );
+    }
   }
 
   onSend(callback: (groupId: string, text: string) => Promise<void>): void {
@@ -154,6 +164,13 @@ export class ResponseHandler {
 
   async init(): Promise<void> {
     await this.memoryStore.init();
+    if (this.dailySummaryStore) {
+      await this.dailySummaryStore.init();
+      this.dailySummaryStore.ensurePastDays().catch((err) =>
+        logger.error({ err }, "[DAILY-SUMMARY] Startup check failed")
+      );
+      this.dailySummaryStore.scheduleMidnightJob();
+    }
   }
 
   handleMessage(groupId: string, msg: BufferedMessage): Promise<AIDecision> {
@@ -229,9 +246,11 @@ export class ResponseHandler {
       const memoryContent = await this.memoryStore.load(groupId);
       const notesContent = await this.memoryStore.loadNotes(groupId);
 
+      const summariesBlock = this.dailySummaryStore?.getSummariesBlock() ?? "";
       const fullMemory = [
         memoryContent,
         notesContent ? `## Saved Notes\n${notesContent}` : "",
+        summariesBlock,
       ].filter(Boolean).join("\n\n");
 
       const saveNote = async (note: string) => {

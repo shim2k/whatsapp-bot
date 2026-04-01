@@ -31,5 +31,6 @@ export const config: AppConfig = {
     botName: process.env.AI_BOT_NAME || "Santa",
     chatHistoryFile: process.env.CHAT_HISTORY_FILE || "./data/group_history.txt",
     maxSearchIterations: parseInt(process.env.AI_MAX_SEARCH_ITERATIONS || "5", 10),
+    dailySummariesFile: process.env.DAILY_SUMMARIES_FILE || "./data/daily_summaries.json",
   },
 };

@@ -14,6 +14,7 @@ export interface AIConfig {
   botName: string;
   chatHistoryFile?: string;
   maxSearchIterations?: number;
+  dailySummariesFile?: string;
 }
 
 export type AIDecision =
