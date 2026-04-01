@@ -125,6 +125,20 @@ export class ParticipantCache {
       }
     }
 
+    // Nothing matched — log the full cache state so mention failures are debuggable
+    logger.warn(
+      {
+        group: groupJid,
+        inputName: name,
+        termsTriedToMatch: terms,
+        participantCount: participants.length,
+        knownParticipants: participants.map((p) => ({
+          jid: p.id,
+          pushName: p.pushName || "(empty)",
+        })),
+      },
+      "[MENTIONS] Could not resolve mention — dumping cache state"
+    );
     return undefined;
   }
 
@@ -159,5 +173,27 @@ export class ParticipantCache {
     });
 
     return { text: resolvedText, mentions };
+  }
+
+  /**
+   * Dump the full cache state for a group at warn level.
+   * Call this from anywhere to diagnose mention resolution failures.
+   */
+  debugDump(groupJid: string): void {
+    const members = this.groupMembers.get(groupJid);
+    const participants = this.getParticipants(groupJid);
+    logger.warn(
+      {
+        group: groupJid,
+        memberJidCount: members?.size ?? 0,
+        participantsWithNames: participants.filter((p) => p.pushName).length,
+        participantsWithoutNames: participants.filter((p) => !p.pushName).length,
+        all: participants.map((p) => ({
+          jid: p.id,
+          pushName: p.pushName || "(empty)",
+        })),
+      },
+      "[PARTICIPANTS] debugDump"
+    );
   }
 }
