@@ -93,6 +93,26 @@ const SAVE_NOTE_TOOL: Anthropic.Tool = {
   },
 };
 
+const SEARCH_WEB_TOOL: Anthropic.Tool = {
+  name: "search_web",
+  description:
+    "Search the internet via DuckDuckGo for current information, news, facts, or anything not in the chat history. Use when someone asks about real-world facts, recent events, or any topic that benefits from up-to-date web results.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      query: {
+        type: "string",
+        description: "The search query. Keep it concise and specific for best results.",
+      },
+      max_results: {
+        type: "number",
+        description: "Maximum number of results to return (1–10, default 8).",
+      },
+    },
+    required: ["query"],
+  },
+};
+
 const SEARCH_TOOL: Anthropic.Tool = {
   name: "search_history",
   description:
@@ -138,7 +158,10 @@ export class ClaudeClient {
   private maxSearchIterations: number;
 
   constructor(config: AIConfig) {
-    this.client = new Anthropic({ apiKey: config.anthropicApiKey });
+    this.client = new Anthropic({
+      apiKey: config.anthropicApiKey,
+      timeout: 60_000, // 60s timeout per request
+    });
     this.responseModel = config.responseModel;
     this.consolidationModel = config.consolidationModel;
     this.historySearcher = new HistorySearcher(config.chatHistoryFile || "");
@@ -157,6 +180,7 @@ export class ClaudeClient {
     toolCallbacks?: {
       saveNote?: (note: string) => Promise<void>;
       modifyCodebase?: (description: string) => Promise<{ summary: string }>;
+      searchWeb?: (query: string, maxResults?: number) => Promise<string>;
     }
   ): Promise<AIDecision> {
     const formattedMessages = recentMessages
@@ -178,8 +202,10 @@ export class ClaudeClient {
     const hasSearch = this.historySearcher.isAvailable();
     const hasSaveNote = !!toolCallbacks?.saveNote;
     const hasModifyCodebase = !!toolCallbacks?.modifyCodebase;
+    const hasSearchWeb = !!toolCallbacks?.searchWeb;
     const intermediateTools: Anthropic.Tool[] = [
       ...(hasSearch ? [SEARCH_TOOL] : []),
+      ...(hasSearchWeb ? [SEARCH_WEB_TOOL] : []),
       ...(hasSaveNote ? [SAVE_NOTE_TOOL] : []),
       ...(hasModifyCodebase ? [MODIFY_CODEBASE_TOOL] : []),
     ];
@@ -191,6 +217,8 @@ export class ClaudeClient {
 
     // Phase 1: Agentic search loop — Claude can search up to maxSearchIterations times
     for (let iteration = 0; iteration < this.maxSearchIterations; iteration++) {
+      logger.info({ iteration, model: this.responseModel, msgCount: messages.length }, "[AI] Calling Claude API");
+      const startMs = Date.now();
       const response = await this.client.messages.create({
         model: this.responseModel,
         max_tokens: 2048,
@@ -199,6 +227,10 @@ export class ClaudeClient {
         tools: allTools,
         messages,
       });
+      logger.info(
+        { iteration, durationMs: Date.now() - startMs, stopReason: response.stop_reason, contentTypes: response.content.map(b => b.type) },
+        "[AI] Claude API responded"
+      );
 
       const decision = this.extractTerminalDecision(response, iteration);
       if (decision) return decision;
@@ -213,7 +245,12 @@ export class ClaudeClient {
         messages.push({ role: "assistant", content: response.content });
         messages.push({ role: "user", content: toolResults });
       } else {
-        // No recognized tools at all — break to forced terminal
+        // Check if Claude returned text without any tool — use it directly
+        const textFallback = response.content.find((b) => b.type === "text");
+        if (textFallback && textFallback.text.trim()) {
+          logger.warn({ iteration }, "[AI] No tool call in loop, using text content as response");
+          return { action: "send", text: textFallback.text };
+        }
         logger.warn({ iteration }, "[AI] No recognized tool in response, forcing terminal");
         break;
       }
@@ -221,6 +258,7 @@ export class ClaudeClient {
 
     // Phase 2: Force terminal decision — only send_message / stay_silent available
     logger.info("[AI SEARCH] Search iterations exhausted, forcing terminal decision");
+    const finalStartMs = Date.now();
     const finalResponse = await this.client.messages.create({
       model: this.responseModel,
       max_tokens: 2048,
@@ -229,12 +267,36 @@ export class ClaudeClient {
       tools: TERMINAL_TOOLS,
       messages,
     });
+    logger.info(
+      { durationMs: Date.now() - finalStartMs, stopReason: finalResponse.stop_reason, contentTypes: finalResponse.content.map(b => b.type) },
+      "[AI] Forced terminal API responded"
+    );
 
     const finalDecision = this.extractTerminalDecision(finalResponse, this.maxSearchIterations);
     if (finalDecision) return finalDecision;
 
-    // True fallback — should never reach here with tool_choice: "any" + terminal tools
-    logger.error("[AI] Failed to get terminal decision even with forced tools");
+    // Fallback: if Claude returned text but no tool call, use the text as a response
+    const textBlock = finalResponse.content.find((b) => b.type === "text");
+    if (textBlock && textBlock.text.trim()) {
+      logger.warn(
+        { stopReason: finalResponse.stop_reason, text: textBlock.text.slice(0, 200) },
+        "[AI] No tool call in forced terminal, using text content as response"
+      );
+      return { action: "send", text: textBlock.text };
+    }
+
+    const toolNames = finalResponse.content
+      .filter((b) => b.type === "tool_use")
+      .map((b) => (b as Anthropic.ToolUseBlock).name);
+    logger.error(
+      {
+        stopReason: finalResponse.stop_reason,
+        contentTypes: finalResponse.content.map((b) => b.type),
+        toolNames,
+        content: JSON.stringify(finalResponse.content).slice(0, 500),
+      },
+      "[AI] Failed to get terminal decision even with forced tools"
+    );
     return { action: "silent", reason: "Failed to get decision" };
   }
 
@@ -284,6 +346,7 @@ export class ClaudeClient {
     toolCallbacks?: {
       saveNote?: (note: string) => Promise<void>;
       modifyCodebase?: (description: string) => Promise<{ summary: string }>;
+      searchWeb?: (query: string, maxResults?: number) => Promise<string>;
     }
   ): Promise<Anthropic.ToolResultBlockParam[]> {
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
@@ -315,6 +378,23 @@ export class ClaudeClient {
             "",
             result.matches,
           ].join("\n"),
+        });
+      }
+
+      if (block.name === "search_web" && toolCallbacks?.searchWeb) {
+        const input = block.input as { query: string; max_results?: number };
+
+        logger.info(
+          { query: input.query, maxResults: input.max_results, iteration },
+          "[AI WEB] Claude requested web search"
+        );
+
+        const result = await toolCallbacks.searchWeb(input.query, input.max_results);
+
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: block.id,
+          content: result,
         });
       }
 

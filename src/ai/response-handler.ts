@@ -3,10 +3,11 @@ import { ClaudeClient } from "./claude-client.js";
 import { CodeModifier } from "./code-modifier.js";
 import { GroupMemory } from "./memory/group-memory.js";
 import { MemoryStore } from "./memory/memory-store.js";
+import { searchWeb as duckDuckSearch } from "./web-search.js";
 import type { AIConfig, AIDecision, BufferedMessage } from "./types.js";
 import logger from "../logger.js";
 
-const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean, hasCodeModify: boolean) => {
+const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean, hasCodeModify: boolean, hasWebSearch: boolean) => {
   const base = `You are ${botName}, a participant in a WhatsApp group chat.
 
 ## Personality
@@ -75,6 +76,28 @@ You have access to the \`search_history\` tool, which searches the group's full 
 - Sender filtering: \`sender\` to find what a specific person said
 - Results show complete messages with surrounding context`;
 
+  const webSearchBlock = `
+
+## Web Search
+You have access to the \`search_web\` tool to look up current information on the internet via DuckDuckGo.
+
+**When to search:**
+- Someone asks about real-world facts, current events, or recent news
+- Questions about prices, weather, scores, or anything time-sensitive
+- Factual questions where you're uncertain or your training data may be outdated
+- Someone explicitly asks you to "search", "look up", or "check online"
+
+**When NOT to search:**
+- You already know the answer confidently from your training data
+- The question is about the group's own history (use \`search_history\` instead)
+- Pure opinion/preference questions
+- Simple arithmetic or language tasks
+
+**Search tips:**
+- Use concise, specific queries (3–6 words work best)
+- If the first search doesn't have what you need, try rephrasing
+- Cite the source URL when sharing factual information from search results`;
+
   const codeModifyBlock = `
 
 ## Self-Modification
@@ -104,7 +127,7 @@ Use mentions only when directly addressing a specific person, not casually.`;
 
 You MUST end with exactly one tool: send_message, send_poll, or stay_silent.`;
 
-  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasCodeModify ? codeModifyBlock : "") + mentionsBlock + ending;
+  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasWebSearch ? webSearchBlock : "") + (hasCodeModify ? codeModifyBlock : "") + mentionsBlock + ending;
 };
 
 const DEBOUNCE_MS = 2000;
@@ -253,12 +276,16 @@ export class ResponseHandler {
           }
         : undefined;
 
+      const searchWeb = async (query: string, maxResults?: number) => {
+        return duckDuckSearch(query, maxResults);
+      };
+
       const decision = await this.claudeClient.decideResponse(
-        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, codeModifyAvailable),
+        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, codeModifyAvailable, true),
         fullMemory,
         recentMessages,
         this.config.botName,
-        { saveNote, modifyCodebase }
+        { saveNote, modifyCodebase, searchWeb }
       );
 
       // Send the message once (not per-caller)

@@ -28,7 +28,7 @@ export const config: AppConfig = {
       10
     ),
     memoryDir: process.env.AI_MEMORY_DIR || "./data/memory",
-    botName: process.env.AI_BOT_NAME || "Santa",
+    botName: process.env.AI_BOT_NAME || "Sente",
     chatHistoryFile: process.env.CHAT_HISTORY_FILE || "./data/group_history.txt",
     maxSearchIterations: parseInt(process.env.AI_MAX_SEARCH_ITERATIONS || "5", 10),
   },
