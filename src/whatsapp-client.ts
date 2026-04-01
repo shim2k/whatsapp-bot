@@ -179,6 +179,33 @@ export class WhatsAppClient extends EventEmitter {
     await this.sock.sendMessage(groupId, { text });
   }
 
+  /**
+   * Send a "composing" (typing) presence update to a group so members see
+   * the "typing…" animation while the bot is preparing a response.
+   * Safe to call repeatedly — WhatsApp resets the 25-second timer each time.
+   */
+  async sendTyping(groupId: string): Promise<void> {
+    if (!this.sock) return;
+    try {
+      await this.sock.sendPresenceUpdate("composing", groupId);
+    } catch (err) {
+      logger.warn({ group: groupId, err }, "[TYPING] Failed to send typing indicator");
+    }
+  }
+
+  /**
+   * Clear the typing indicator by sending a "paused" presence update.
+   * Called after the bot sends its response (or decides to stay silent).
+   */
+  async clearTyping(groupId: string): Promise<void> {
+    if (!this.sock) return;
+    try {
+      await this.sock.sendPresenceUpdate("paused", groupId);
+    } catch (err) {
+      logger.warn({ group: groupId, err }, "[TYPING] Failed to clear typing indicator");
+    }
+  }
+
   async sendPoll(
     groupId: string,
     name: string,

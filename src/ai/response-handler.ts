@@ -130,6 +130,8 @@ export class ResponseHandler {
     options: string[],
     selectableCount: number
   ) => Promise<void>;
+  private typingCallback?: (groupId: string) => Promise<void>;
+  private clearTypingCallback?: (groupId: string) => Promise<void>;
 
   constructor(config: AIConfig) {
     this.config = config;
@@ -150,6 +152,14 @@ export class ResponseHandler {
     ) => Promise<void>
   ): void {
     this.pollCallback = callback;
+  }
+
+  onTyping(callback: (groupId: string) => Promise<void>): void {
+    this.typingCallback = callback;
+  }
+
+  onClearTyping(callback: (groupId: string) => Promise<void>): void {
+    this.clearTypingCallback = callback;
   }
 
   async init(): Promise<void> {
@@ -226,6 +236,18 @@ export class ResponseHandler {
         return;
       }
 
+      // Start typing indicator. WhatsApp resets the animation after ~25s so
+      // we refresh every 20s until the response is sent (or we give up).
+      let typingInterval: ReturnType<typeof setInterval> | undefined;
+      if (this.typingCallback) {
+        void this.typingCallback(groupId).catch(() => {});
+        typingInterval = setInterval(
+          () => void this.typingCallback!(groupId).catch(() => {}),
+          20_000
+        );
+      }
+
+      try {
       const memoryContent = await this.memoryStore.load(groupId);
       const notesContent = await this.memoryStore.loadNotes(groupId);
 
@@ -300,6 +322,13 @@ export class ResponseHandler {
       if (this.pendingRestart) {
         this.pendingRestart = false;
         this.scheduleRestart();
+      }
+      } finally {
+        // Always stop the typing indicator, whether we sent, stayed silent, or errored
+        if (typingInterval !== undefined) clearInterval(typingInterval);
+        if (this.clearTypingCallback) {
+          void this.clearTypingCallback(groupId).catch(() => {});
+        }
       }
     } catch (err) {
       logger.error({ group: groupId, err }, "[AI ERROR]");

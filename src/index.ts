@@ -24,6 +24,14 @@ async function main() {
     await client.sendPoll(groupId, question, options, selectableCount);
   });
 
+  handler.onTyping(async (groupId) => {
+    await client.sendTyping(groupId);
+  });
+
+  handler.onClearTyping(async (groupId) => {
+    await client.clearTyping(groupId);
+  });
+
   client.on("message", async (msg) => {
     logger.info({ group: msg.groupId, sender: msg.sender, text: msg.text }, "[MSG IN]");
 
