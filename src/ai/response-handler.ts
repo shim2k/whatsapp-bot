@@ -3,10 +3,12 @@ import { ClaudeClient } from "./claude-client.js";
 import { CodeModifier } from "./code-modifier.js";
 import { GroupMemory } from "./memory/group-memory.js";
 import { MemoryStore } from "./memory/memory-store.js";
+import { FiveDaySummary } from "./memory/five-day-summary.js";
+import { searchWeb, formatSearchResults } from "./web-search.js";
 import type { AIConfig, AIDecision, BufferedMessage } from "./types.js";
 import logger from "../logger.js";
 
-const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean, hasCodeModify: boolean) => {
+const SYSTEM_PROMPT = (botName: string, hasHistorySearch: boolean, hasNotes: boolean, hasClaude: boolean, hasWebSearch: boolean) => {
   const base = `You are ${botName}, a participant in a WhatsApp group chat.
 
 ## Personality
@@ -75,13 +77,41 @@ You have access to the \`search_history\` tool, which searches the group's full 
 - Sender filtering: \`sender\` to find what a specific person said
 - Results show complete messages with surrounding context`;
 
-  const codeModifyBlock = `
+  const webSearchBlock = `
 
-## Self-Modification
-You have access to \`modify_codebase\` to change your own source code.
-Use when someone asks to add features, fix bugs, or change your behavior programmatically.
-Provide a clear, detailed task description in English. The bot restarts automatically after changes.
-After the modification completes, reply concisely (1-2 sentences) in the group's language — just say what was done (success) or what went wrong (failure). No progress updates, no fluff.`;
+## Web Search
+You have access to the \`search_web\` tool, which searches the web via DuckDuckGo.
+
+**When to search the web:**
+- Someone asks about current events, news, or anything time-sensitive
+- Questions about prices, stocks, weather, sports results
+- Factual questions you're not confident about ("מה המחיר של...", "מתי נולד...", "איך עושים...")
+- Any topic where up-to-date external information would clearly improve your answer
+
+**When NOT to search:**
+- The answer is already in the conversation or your training knowledge
+- The question is about past group conversations (use search_history instead)
+- The query is clearly opinion-based or about group dynamics
+
+**Search tips:**
+- Keep queries short and specific — treat it like a search engine
+- Hebrew and English both work
+- You can search multiple times if the first result doesn't answer the question
+- Summarise results in the group's language — don't paste raw URLs`;
+
+  const claudeBlock = `
+
+## Claude Code
+You have access to the \`claude\` tool which runs Claude Code — a powerful coding agent that can do anything in the bot's project directory.
+
+Use it for:
+- Modifying the bot's source code (add features, fix bugs, change behavior)
+- Researching the codebase (reading files, understanding architecture)
+- Running commands (build, test, inspect git history, etc.)
+- Any task that benefits from file access and shell commands
+
+Provide a clear, detailed prompt in English. If code was changed, the bot restarts automatically.
+After the task completes, reply concisely (1-2 sentences) in the group's language — just say what was done (success) or what went wrong (failure). No progress updates, no fluff.`;
 
   const mentionsBlock = `
 
@@ -104,7 +134,7 @@ Use mentions only when directly addressing a specific person, not casually.`;
 
 You MUST end with exactly one tool: send_message, send_poll, or stay_silent.`;
 
-  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasCodeModify ? codeModifyBlock : "") + mentionsBlock + ending;
+  return base + (hasNotes ? notesBlock : "") + (hasHistorySearch ? searchBlock : "") + (hasWebSearch ? webSearchBlock : "") + (hasClaude ? claudeBlock : "") + mentionsBlock + ending;
 };
 
 const DEBOUNCE_MS = 2000;
@@ -121,6 +151,9 @@ export class ResponseHandler {
   private claudeClient: ClaudeClient;
   private codeModifier = new CodeModifier();
   private memoryStore: MemoryStore;
+  private fiveDaySummary: FiveDaySummary;
+  private fiveDaySummarizationInProgress = new Set<string>();
+  private seededGroups = new Set<string>();
   private config: AIConfig;
   private pendingRestart = false;
   private sendCallback?: (groupId: string, text: string) => Promise<void>;
@@ -135,6 +168,11 @@ export class ResponseHandler {
     this.config = config;
     this.claudeClient = new ClaudeClient(config);
     this.memoryStore = new MemoryStore(config.memoryDir);
+    this.fiveDaySummary = new FiveDaySummary(
+      config.memoryDir,
+      config.fiveDayPeriodSeconds,
+      config.fiveDayMaxPeriods
+    );
   }
 
   onSend(callback: (groupId: string, text: string) => Promise<void>): void {
@@ -156,13 +194,37 @@ export class ResponseHandler {
     await this.memoryStore.init();
   }
 
-  handleMessage(groupId: string, msg: BufferedMessage): Promise<AIDecision> {
+  async handleMessage(groupId: string, msg: BufferedMessage): Promise<AIDecision> {
     const memory = this.getGroupMemory(groupId);
+
+    // On first access after restart, seed ring buffer from raw log on disk
+    if (!this.seededGroups.has(groupId)) {
+      this.seededGroups.add(groupId);
+      try {
+        const saved = await this.fiveDaySummary.loadRecentMessages(
+          groupId,
+          this.config.slidingWindowSize
+        );
+        if (saved.length > 0) {
+          for (const m of saved) memory.addMessage(m);
+          memory.drainEvictionQueue(); // discard evictions from seeding
+          logger.info({ group: groupId, count: saved.length }, "[MEMORY] Seeded ring buffer from raw log");
+        }
+      } catch (err) {
+        logger.error({ group: groupId, err }, "[MEMORY] Failed to seed ring buffer");
+      }
+    }
+
     const shouldConsolidate = memory.addMessage(msg);
 
     if (shouldConsolidate && !this.consolidationInProgress.has(groupId)) {
       this.triggerConsolidation(groupId, memory);
     }
+
+    // Fire-and-forget: append raw message to 5-day period file
+    this.appendToRawLog(groupId, msg);
+    // Fire-and-forget: check if 5-day period expired, summarize if so
+    this.checkFiveDayPeriod(groupId, msg.timestamp);
 
     return this.debouncedDecide(groupId);
   }
@@ -228,10 +290,12 @@ export class ResponseHandler {
 
       const memoryContent = await this.memoryStore.load(groupId);
       const notesContent = await this.memoryStore.loadNotes(groupId);
+      const fiveDaySummaryContent = await this.fiveDaySummary.loadSummary(groupId);
 
       const fullMemory = [
         memoryContent,
         notesContent ? `## Saved Notes\n${notesContent}` : "",
+        fiveDaySummaryContent ? `## 5-Day History\n${fiveDaySummaryContent}` : "",
       ].filter(Boolean).join("\n\n");
 
       const saveNote = async (note: string) => {
@@ -239,26 +303,31 @@ export class ResponseHandler {
         logger.info({ group: groupId, note }, "[AI NOTE] Note saved");
       };
 
-      const codeModifyAvailable = !this.codeModifier.isBusy;
-      const modifyCodebase = codeModifyAvailable
-        ? async (description: string) => {
-            logger.info({ group: groupId, description }, "[CODE-MODIFY] Callback invoked");
-            const result = await this.codeModifier.modify(description);
+      const claudeAvailable = !this.codeModifier.isBusy;
+      const runClaude = claudeAvailable
+        ? async (prompt: string) => {
+            logger.info({ group: groupId, prompt }, "[CLAUDE] Callback invoked");
+            const result = await this.codeModifier.run(prompt);
             logger.info(
-              { group: groupId, success: result.success, needsRestart: result.needsRestart, prUrl: result.prUrl },
-              "[CODE-MODIFY] Callback result"
+              { group: groupId, success: result.success, needsRestart: result.needsRestart },
+              "[CLAUDE] Callback result"
             );
             if (result.needsRestart) this.pendingRestart = true;
             return { summary: result.summary };
           }
         : undefined;
 
+      const webSearch = async (query: string): Promise<string> => {
+        const response = await searchWeb(query);
+        return formatSearchResults(response);
+      };
+
       const decision = await this.claudeClient.decideResponse(
-        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, codeModifyAvailable),
+        SYSTEM_PROMPT(this.config.botName, this.claudeClient.hasHistorySearch(), true, claudeAvailable, true),
         fullMemory,
         recentMessages,
         this.config.botName,
-        { saveNote, modifyCodebase }
+        { saveNote, runClaude, searchWeb: webSearch }
       );
 
       // Send the message once (not per-caller)
@@ -324,6 +393,53 @@ export class ResponseHandler {
         logger.error({ err }, "[RESTART] Build failed, skipping restart");
       }
     }, 3000);
+  }
+
+  private appendToRawLog(groupId: string, msg: BufferedMessage): void {
+    this.fiveDaySummary
+      .appendRaw(groupId, msg.sender, msg.text, msg.timestamp)
+      .catch((err) => logger.error({ group: groupId, err }, "[5DAY] Failed to append raw"));
+  }
+
+  private checkFiveDayPeriod(groupId: string, currentTimestamp: number): void {
+    if (this.fiveDaySummarizationInProgress.has(groupId)) return;
+
+    (async () => {
+      try {
+        const expired = await this.fiveDaySummary.isPeriodExpired(groupId, currentTimestamp);
+        if (!expired) return;
+
+        this.fiveDaySummarizationInProgress.add(groupId);
+        logger.info({ group: groupId }, "[5DAY] Period expired, starting summarization");
+
+        const rawContent = await this.fiveDaySummary.loadRaw(groupId);
+        if (!rawContent.trim()) {
+          logger.info({ group: groupId }, "[5DAY] No raw content, skipping");
+          return;
+        }
+
+        const meta = await this.fiveDaySummary.loadMeta(groupId);
+        const periodStart = new Date((meta?.periodStart || currentTimestamp) * 1000);
+        const periodEnd = new Date(currentTimestamp * 1000);
+
+        const existingSummary = await this.fiveDaySummary.loadSummary(groupId);
+        const summary = await this.claudeClient.summarizeFiveDayPeriod(
+          rawContent,
+          existingSummary,
+          periodStart,
+          periodEnd
+        );
+
+        const header = `## Period: ${periodStart.toLocaleDateString("he-IL")} — ${periodEnd.toLocaleDateString("he-IL")}`;
+        await this.fiveDaySummary.finalizePeriod(groupId, `${header}\n${summary}`);
+
+        logger.info({ group: groupId }, "[5DAY] Summarization complete");
+      } catch (err) {
+        logger.error({ group: groupId, err }, "[5DAY] Summarization failed");
+      } finally {
+        this.fiveDaySummarizationInProgress.delete(groupId);
+      }
+    })();
   }
 
   private triggerConsolidation(

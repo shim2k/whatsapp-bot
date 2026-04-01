@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { AIConfig, AIDecision, BufferedMessage } from "./types.js";
 import { HistorySearcher } from "./history-search.js";
+import { searchWeb, formatSearchResults } from "./web-search.js";
 import logger from "../logger.js";
 
 const TERMINAL_TOOLS: Anthropic.Tool[] = [
@@ -60,20 +61,20 @@ const TERMINAL_TOOLS: Anthropic.Tool[] = [
   },
 ];
 
-const MODIFY_CODEBASE_TOOL: Anthropic.Tool = {
-  name: "modify_codebase",
+const CLAUDE_TOOL: Anthropic.Tool = {
+  name: "claude",
   description:
-    "Modify the bot's own source code using Claude Code. Use when someone asks to add a feature, fix a bug, or change behavior.",
+    "Run Claude Code to perform any task: modify code, research, analyze files, run commands, etc. Claude Code operates in the bot's project directory with full access.",
   input_schema: {
     type: "object" as const,
     properties: {
-      task_description: {
+      prompt: {
         type: "string",
         description:
-          "A clear, detailed description in English of what code changes to make.",
+          "A clear, detailed prompt in English describing what Claude Code should do.",
       },
     },
-    required: ["task_description"],
+    required: ["prompt"],
   },
 };
 
@@ -90,6 +91,23 @@ const SAVE_NOTE_TOOL: Anthropic.Tool = {
       },
     },
     required: ["note"],
+  },
+};
+
+const SEARCH_WEB_TOOL: Anthropic.Tool = {
+  name: "search_web",
+  description:
+    "Search the web using DuckDuckGo. Use when you need current information, news, facts, prices, weather, or anything that requires up-to-date external knowledge not available in the chat history.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      query: {
+        type: "string",
+        description:
+          "The search query. Be specific and concise — treat it like a search engine query. English or Hebrew both work.",
+      },
+    },
+    required: ["query"],
   },
 };
 
@@ -159,7 +177,8 @@ export class ClaudeClient {
     botName: string,
     toolCallbacks?: {
       saveNote?: (note: string) => Promise<void>;
-      modifyCodebase?: (description: string) => Promise<{ summary: string }>;
+      runClaude?: (prompt: string) => Promise<{ summary: string }>;
+      searchWeb?: (query: string) => Promise<string>;
     }
   ): Promise<AIDecision> {
     const formattedMessages = recentMessages
@@ -180,11 +199,13 @@ export class ClaudeClient {
 
     const hasSearch = this.historySearcher.isAvailable();
     const hasSaveNote = !!toolCallbacks?.saveNote;
-    const hasModifyCodebase = !!toolCallbacks?.modifyCodebase;
+    const hasClaude = !!toolCallbacks?.runClaude;
+    const hasWebSearch = !!toolCallbacks?.searchWeb;
     const intermediateTools: Anthropic.Tool[] = [
+      ...(hasWebSearch ? [SEARCH_WEB_TOOL] : []),
       ...(hasSearch ? [SEARCH_TOOL] : []),
       ...(hasSaveNote ? [SAVE_NOTE_TOOL] : []),
-      ...(hasModifyCodebase ? [MODIFY_CODEBASE_TOOL] : []),
+      ...(hasClaude ? [CLAUDE_TOOL] : []),
     ];
     const allTools = [...intermediateTools, ...TERMINAL_TOOLS];
 
@@ -262,10 +283,15 @@ export class ClaudeClient {
       return { action: "send", text: textBlock.text };
     }
 
+    const toolNames = finalResponse.content
+      .filter((b) => b.type === "tool_use")
+      .map((b) => (b as Anthropic.ToolUseBlock).name);
     logger.error(
       {
         stopReason: finalResponse.stop_reason,
         contentTypes: finalResponse.content.map((b) => b.type),
+        toolNames,
+        content: JSON.stringify(finalResponse.content).slice(0, 500),
       },
       "[AI] Failed to get terminal decision even with forced tools"
     );
@@ -317,13 +343,31 @@ export class ClaudeClient {
     iteration: number,
     toolCallbacks?: {
       saveNote?: (note: string) => Promise<void>;
-      modifyCodebase?: (description: string) => Promise<{ summary: string }>;
+      runClaude?: (prompt: string) => Promise<{ summary: string }>;
+      searchWeb?: (query: string) => Promise<string>;
     }
   ): Promise<Anthropic.ToolResultBlockParam[]> {
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
     for (const block of response.content) {
       if (block.type !== "tool_use") continue;
+
+      if (block.name === "search_web" && toolCallbacks?.searchWeb) {
+        const input = block.input as { query: string };
+
+        logger.info(
+          { query: input.query, iteration },
+          "[WEB SEARCH] Claude requested web search"
+        );
+
+        const result = await toolCallbacks.searchWeb(input.query);
+
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: block.id,
+          content: result,
+        });
+      }
 
       if (block.name === "search_history") {
         const input = block.input as {
@@ -366,15 +410,15 @@ export class ClaudeClient {
         });
       }
 
-      if (block.name === "modify_codebase" && toolCallbacks?.modifyCodebase) {
-        const input = block.input as { task_description: string };
+      if (block.name === "claude" && toolCallbacks?.runClaude) {
+        const input = block.input as { prompt: string };
 
         logger.info(
-          { task: input.task_description, iteration },
-          "[AI CODE-MODIFY] Modifying codebase"
+          { prompt: input.prompt, iteration },
+          "[AI CLAUDE] Running Claude Code"
         );
 
-        const result = await toolCallbacks.modifyCodebase(input.task_description);
+        const result = await toolCallbacks.runClaude(input.prompt);
 
         toolResults.push({
           type: "tool_result",
@@ -432,5 +476,47 @@ Return ONLY the updated markdown document, nothing else.`;
 
     const textBlock = response.content.find((b) => b.type === "text");
     return textBlock ? textBlock.text : currentMemory;
+  }
+
+  async summarizeFiveDayPeriod(
+    rawConversation: string,
+    existingSummary: string,
+    periodStart: Date,
+    periodEnd: Date
+  ): Promise<string> {
+    const prompt = `You are a memory summarization assistant for a WhatsApp group chat bot.
+
+Summarize the following 5-day conversation period into a concise bullet-point summary.
+
+## Period
+${periodStart.toLocaleDateString("he-IL")} — ${periodEnd.toLocaleDateString("he-IL")}
+
+## Existing Summary (previous periods)
+${existingSummary || "(none)"}
+
+## Raw Conversation
+${rawConversation}
+
+## Instructions
+Produce a 100-200 word bullet-point summary covering:
+- Key discussions and topics
+- Notable events or decisions
+- Group dynamics and interactions
+- Action items or plans mentioned
+
+Rules:
+- Write in the same language the group uses (likely Hebrew)
+- Be concise — focus on what matters
+- Don't repeat information already in the existing summary
+- Return ONLY the bullet points, no headers or extra formatting`;
+
+    const response = await this.client.messages.create({
+      model: this.consolidationModel,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: prompt }],
+    });
+
+    const textBlock = response.content.find((b) => b.type === "text");
+    return textBlock ? textBlock.text : "";
   }
 }
